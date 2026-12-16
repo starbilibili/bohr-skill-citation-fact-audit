@@ -1,0 +1,61 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "type": "object",
+  "required": [
+    "manuscript_ref",
+    "claims_to_verify",
+    "citation_anchors",
+    "bibliography_consistency",
+    "audit_facets",
+    "non_overreach_locks"
+  ],
+  "properties": {
+    "claims_to_verify": {
+      "type": "array",
+      "items": {
+        "$ref": "#/$defs/claim"
+      }
+    },
+    "audit_facets": {
+      "type": "array",
+      "items": {
+        "enum": [
+          "factual_verification",
+          "citation_support",
+          "methodology_design",
+          "statistical_reporting",
+          "argumentation_chain",
+          "academic_norms"
+        ]
+      },
+      "minItems": 6
+    },
+    "non_overreach_locks": {
+      "type": "object",
+      "properties": {
+        "strict_audit_only": {
+          "const": true
+        }
+      },
+      "required": [
+        "strict_audit_only"
+      ]
+    }
+  },
+  "$defs": {
+    "claim": {
+      "$schema": "https://json-schema.org/draft/2020-12/schema",
+      "type": "object",
+      "required": [
+        "claim_id",
+        "claim_quote",
+        "manuscript_anchor"
+      ],
+      "properties": {
+        "claim_id": {
+          "pattern": "^CL[0-9]+$"
+        }
+      }
+    }
+  }
+}

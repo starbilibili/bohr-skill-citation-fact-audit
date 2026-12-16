@@ -1,0 +1,51 @@
+{
+  "verdicts": [
+    "supported_by_cited_source",
+    "partially_supported_with_caveat",
+    "unsupported_or_overstated",
+    "contradicted_by_cited_source",
+    "wrong_source_or_chain_mismatch",
+    "pending_source_unavailable"
+  ],
+  "severities": [
+    "blocking_factual_error",
+    "major_grounding_gap",
+    "academic_norm_defect",
+    "advisory_suggestion"
+  ],
+  "defaults": {
+    "supported_by_cited_source": "",
+    "partially_supported_with_caveat": "advisory_suggestion",
+    "unsupported_or_overstated": "major_grounding_gap",
+    "contradicted_by_cited_source": "blocking_factual_error",
+    "wrong_source_or_chain_mismatch": "major_grounding_gap",
+    "pending_source_unavailable": ""
+  },
+  "reliability": [
+    "peer_reviewed_vor",
+    "erratum_corrigendum",
+    "preprint",
+    "secondary_citation",
+    "grey_or_unverified",
+    "retracted_withdrawn",
+    "unavailable"
+  ],
+  "decimal_precision": 28,
+  "tolerance": "0",
+  "units": {
+    "%": "0.01",
+    "mg/l": "1",
+    "ug/ml": "1",
+    "°c": "+273.15",
+    "k": "1"
+  },
+  "patterns": {
+    "number": "\\[(\\d+(?:\\s*[–,-]\\s*\\d+)*)\\]",
+    "latex": "\\\\(?:cite[pt]?|parencite|textcite)(?:\\[[^\\]]*\\])*\\{([^}]+)\\}",
+    "foot": "\\[\\^([^\\]]+)\\]|\\\\footnote\\{([^}]+)\\}",
+    "doi": "10\\.\\d{4,}/[-._;()/:A-Za-z0-9]+",
+    "url": "https?://[^\\s<>]+",
+    "arxiv": "arXiv:\\s*\\d{4}\\.\\d{4,5}(?:v\\d+)?",
+    "author": "(?<![A-Za-z'-])([A-Z][A-Za-z'-]+)(?: et al\\.?| (?:&|and) [A-Z][\\w-]+)?(,\\s*|\\s*\\(\\s*|\\s+)((?:19|20)\\d{2})(?!\\d)"
+  }
+}

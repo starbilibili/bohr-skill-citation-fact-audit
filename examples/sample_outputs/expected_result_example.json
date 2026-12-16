@@ -1,0 +1,7 @@
+{
+  "_example_notice": "ILLUSTRATIVE_SYNTHETIC_EXAMPLE_ONLY",
+  "case_id": "bench-membrane",
+  "status": "partial",
+  "claim_verdicts": [{"claim_id":"CL01","verdict":"supported_by_cited_source"}],
+  "uncertainty":["节选，仅示意字段结构。"]
+}

@@ -1,0 +1,93 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "type": "object",
+  "required": [
+    "case_id",
+    "status",
+    "claim_verdicts",
+    "findings",
+    "uncertainty",
+    "conservation_summary"
+  ],
+  "properties": {
+    "status": {
+      "$ref": "#/$defs/state"
+    },
+    "claim_verdicts": {
+      "type": "array",
+      "items": {
+        "$ref": "#/$defs/decision"
+      }
+    },
+    "findings": {
+      "type": "array",
+      "items": {
+        "$ref": "#/$defs/issue"
+      }
+    },
+    "uncertainty": {
+      "type": "array",
+      "minItems": 1
+    },
+    "conservation_summary": {
+      "type": "object"
+    }
+  },
+  "$defs": {
+    "decision": {
+      "$schema": "https://json-schema.org/draft/2020-12/schema",
+      "type": "object",
+      "required": [
+        "claim_id",
+        "verdict"
+      ],
+      "properties": {
+        "verdict": {
+          "enum": [
+            "supported_by_cited_source",
+            "partially_supported_with_caveat",
+            "unsupported_or_overstated",
+            "contradicted_by_cited_source",
+            "wrong_source_or_chain_mismatch",
+            "pending_source_unavailable"
+          ]
+        }
+      }
+    },
+    "issue": {
+      "$schema": "https://json-schema.org/draft/2020-12/schema",
+      "type": "object",
+      "required": [
+        "finding_id",
+        "issue_category",
+        "severity"
+      ],
+      "properties": {
+        "issue_category": {
+          "enum": [
+            "factual_verification",
+            "citation_support",
+            "methodology_design",
+            "statistical_reporting",
+            "argumentation_chain",
+            "academic_norms"
+          ]
+        },
+        "severity": {
+          "enum": [
+            "blocking_factual_error",
+            "major_grounding_gap",
+            "academic_norm_defect",
+            "advisory_suggestion"
+          ]
+        }
+      }
+    },
+    "state": {
+      "enum": [
+        "complete",
+        "partial"
+      ]
+    }
+  }
+}

@@ -1,0 +1,97 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "type": "object",
+  "required": [
+    "claim_verdicts",
+    "findings",
+    "checked_facets"
+  ],
+  "properties": {
+    "claim_verdicts": {
+      "type": "array",
+      "items": {
+        "$ref": "#/$defs/decision"
+      }
+    },
+    "findings": {
+      "type": "array",
+      "items": {
+        "$ref": "#/$defs/issue"
+      }
+    },
+    "checked_facets": {
+      "type": "array",
+      "minItems": 6
+    },
+    "pending_human_confirmation": {
+      "type": [
+        "array",
+        "null"
+      ]
+    },
+    "uncertainty": {
+      "type": [
+        "string",
+        "array",
+        "null"
+      ]
+    },
+    "contract_values": {
+      "type": [
+        "object",
+        "null"
+      ]
+    }
+  },
+  "$defs": {
+    "decision": {
+      "$schema": "https://json-schema.org/draft/2020-12/schema",
+      "type": "object",
+      "required": [
+        "claim_id",
+        "verdict"
+      ],
+      "properties": {
+        "verdict": {
+          "enum": [
+            "supported_by_cited_source",
+            "partially_supported_with_caveat",
+            "unsupported_or_overstated",
+            "contradicted_by_cited_source",
+            "wrong_source_or_chain_mismatch",
+            "pending_source_unavailable"
+          ]
+        }
+      }
+    },
+    "issue": {
+      "$schema": "https://json-schema.org/draft/2020-12/schema",
+      "type": "object",
+      "required": [
+        "finding_id",
+        "issue_category",
+        "severity"
+      ],
+      "properties": {
+        "issue_category": {
+          "enum": [
+            "factual_verification",
+            "citation_support",
+            "methodology_design",
+            "statistical_reporting",
+            "argumentation_chain",
+            "academic_norms"
+          ]
+        },
+        "severity": {
+          "enum": [
+            "blocking_factual_error",
+            "major_grounding_gap",
+            "academic_norm_defect",
+            "advisory_suggestion"
+          ]
+        }
+      }
+    }
+  }
+}

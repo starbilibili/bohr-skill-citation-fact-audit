@@ -1,0 +1,51 @@
+{
+  "facets": [
+    "factual_verification",
+    "citation_support",
+    "methodology_design",
+    "statistical_reporting",
+    "argumentation_chain",
+    "academic_norms"
+  ],
+  "sections": [
+    "Abstract",
+    "Introduction",
+    "Methods",
+    "Results",
+    "Discussion",
+    "Conclusion",
+    "Tables",
+    "Ethics",
+    "References",
+    "Appendix"
+  ],
+  "checks": {
+    "ethics_irb_approval": "\\bIRB\\b|ethic|伦理",
+    "informed_consent": "informed consent|知情同意",
+    "conflict_of_interest": "conflict|competing interests|COI|利益冲突",
+    "funding_disclosure": "funding|funded|资助",
+    "data_availability": "data availability|data sharing|数据可用",
+    "code_availability": "code availability|github|代码可用",
+    "authorship_credit": "author contributions|CRediT roles|作者贡献",
+    "control_group_or_randomization_in_methods": "control group|randomi[sz]|对照组|随机",
+    "sample_size_justification": "power analysis|sample size calculation|样本量估算",
+    "statistical_test_assumption_reporting": "normality|homoscedasticity|正态性|方差齐性",
+    "duplicate_publication": "previously published|重复发表"
+  },
+  "whitelist": "(?<![A-Za-z])(?:CL|[FSDTR])\\d+|\\[\\d+(?:[-–, ]+\\d+)*\\]|10\\.\\d{4,}/[^\\s，。]+|arXiv:\\S+|PMC?ID:?\\s*(?:PMC)?\\d+|(?<![\\d.])(?:1[5-9]|20|21)\\d{2}(?:-\\d{2}(?:-\\d{2})?)?(?!\\d|\\.\\d)|(?<![a-z])v\\d+(?:\\.\\d+)*|UTF-8|GB18030|SHA-256|(?:Table|Figure|Section|Page|Fig\\.|Sec\\.)\\s*\\d+(?:\\.\\d+)*|(?:表|图|第)\\s*\\d+(?:\\.\\d+)*(?:\\s*[个条项页节章])?|(?<![a-z])p\\s*(?:<|≤|<=)\\s*0?\\.0+(?:5|1)(?!\\d)|(?:alpha|α)\\s*=\\s*0?\\.\\d+|(?:[1-9]\\d?)\\s*%\\s*CI(?![a-z])|CO2|PM2\\.5|pH\\s*0-14|(?:Claim|问题|主张|建议|编号)\\s*#?\\s*\\d+(?:\\.\\d+)*(?!\\d|\\.\\d)|(?<![\\d.])\\d+\\s*(?:天|条|类|项|页|节|章|处|个|年|月|日|周|小时)|^\\s*(?:#{1,6}\\s*)?\\d+(?:\\.\\d+)*[、.)]\\s*",
+  "absolute": "已?(?:全面|全文|整篇)(?:润色|改写)|(?:润色|改写)了?(?:全文|整篇|整部论文)|(?:我|本工具|Agent|助手).{0,8}?已(?:润色|改写)|(?:替代?|代替)作者.{0,14}(?:结论|判断|裁决)|全网核实|零错误|绝对证[明实]|100%\\s*(?:有效|正确|可靠)|rewrote the (?:entire )?manuscript|guaranteed correct",
+  "negative": "(?:不(?!仅|但)|未(?!来)|无意|禁止|避免|拒绝|无法|无需|没有|\\b(?:never|not|cannot)\\b)",
+  "skip": [
+    "resources",
+    "datasets",
+    "expected_artifacts",
+    "rubric",
+    "output_contract",
+    "criteria",
+    "weights",
+    "examples",
+    "schema",
+    "gold",
+    "scoring"
+  ]
+}
