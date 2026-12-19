@@ -65,6 +65,55 @@ def author(s):
     return m[0].lower() if m else ""
 
 
+def unique_best(ranked):
+    ranked.sort(reverse=True)
+    if ranked and ranked[0][0] and (len(ranked) == 1 or ranked[0][0] > ranked[1][0]):
+        return ranked[0][1]
+
+
+def given_initial(value, surname):
+    if isinstance(value, list):
+        return given_initial(value[0], surname) if value else ""
+    if isinstance(value, dict):
+        return str(value.get("given") or "")[:1].lower()
+    family = r"\b" + re.escape(surname) + r"\b"
+    m = re.search(family + r",?[ \t]+(?!et\b)([a-z])[a-z]*\b", value, re.I)
+    if not m:
+        m = re.search(r"\b([a-z])[a-z]*\.?[ \t]+" + family, value, re.I)
+    return m[1].lower() if m else ""
+
+
+def title_words(text):
+    return set(re.findall(r"[a-z]{3,}|[一-龥]{2,}", text.lower())) - {
+        "the", "and", "for", "with", "from", "title", "doi", "author", "journal"
+    }
+
+
+def bibliography_lookup(records):
+    """Index DOI and initial surname words, retaining input order for ties."""
+    identifiers = defaultdict(set)
+    words = defaultdict(set)
+    items = list(records)
+    for i, (_, raw) in enumerate(items):
+        ident = doi(raw)
+        if ident:
+            identifiers[ident].add(i)
+        for word in re.findall(r"\b[a-z]+", raw, re.I):
+            words[word.lower()].add(i)
+
+    def matches(ident, surname):
+        by_doi = identifiers.get(ident, set())
+        first = re.split("[-']", surname, 1)[0]
+        candidates = by_doi | words.get(first, set())
+        pattern = re.compile(r"\b" + re.escape(surname) + r"(?![a-z])", re.I)
+        for i in sorted(candidates):
+            key, raw = items[i]
+            if i in by_doi or surname and pattern.search(raw):
+                yield key
+
+    return matches
+
+
 def facets(q):
     return [F[0]] + [
         f
@@ -83,7 +132,7 @@ def facets(q):
 
 
 def build(w, inv, extra):
-    cs = lines(w / "chunks.jsonl")
+    cs = lines(w / "chunks.json")
     ma = next((x for x in inv["assets"] if x["role"] == MAN), {})
     mid = ma.get("asset_id")
     body = [c for c in cs if c["asset_id"] == mid and not c["in_references"]]
@@ -117,6 +166,18 @@ def build(w, inv, extra):
         searched_indexes=[x["relpath"] for x in inv["assets"] if x["role"] == BIB],
     )
     mapping = as_dict(inv["manifest"].get("sources") or inv["case"].get("sources"))
+    entry_keys = {}
+    matching_refs = bibliography_lookup(refs.items())
+    matching_entries = bibliography_lookup((k, e["raw"]) for k, e in entries.items())
+    for key in entries:
+        entry_keys.setdefault(key.lower(), key)
+    paths = {a["relpath"]: aid for aid, a in sources.items()}
+    headers = {}
+    for aid, a in sources.items():
+        raw = a["relpath"] + " " + (a.get("header") or "")
+        title = re.search(r"^Title[:：]\s*(.+)", a.get("header") or "", re.I | re.M)
+        heading = title[1] if title else (a.get("header") or "").strip().split("\n")[0]
+        headers[aid] = (raw.lower(), doi(raw), title_words(heading))
     claims = []
     anchors = []
 
@@ -131,42 +192,31 @@ def build(w, inv, extra):
         y = year(key) if anchor["style"] == "author" else year(ref)
         ident = doi(ref or key)
 
-        def match(raw):
-            return bool(
-                ident
-                and ident == doi(raw)
-                or surname
-                and re.search(r"\b" + re.escape(surname) + r"(?![a-z])", raw, re.I)
-            )
-
         if not ref and not key.isdigit():
-            refkey = next(
-                (k for k, v in refs.items() if match(v) and (not y or year(v) == y)),
-                None,
-            )
+            refkey = unique_best([
+                (50 if ident and doi(refs[k]) == ident else 1, k)
+                for k in matching_refs(ident, surname) if not y or year(refs[k]) == y
+            ])
             if refkey:
                 ref = refs[refkey]
                 used.add(refkey)
-        ek = next((k for k in entries if k.lower() == low), None)
+        ek = entry_keys.get(low)
         if not ek and (ref or not key.isdigit()):
-            choices = [k for k, e in entries.items() if match(e["raw"])]
-            ek = next(
-                (
-                    k
-                    for k in choices
-                    if y and year(entries[k]) == y
-                ),
-                choices[0] if len(choices) == 1 else None,
-            )
+            ek = unique_best([
+                (1 + 50 * bool(ident and doi(entries[k]["raw"]) == ident)
+                 + 10 * bool(y and year(entries[k]) == y), k)
+                for k in matching_entries(ident, surname)
+            ])
         e = entries.get(ek, {})
         if ek:
             used.add(ek)
         used.add(key)
         if e:
             surname = author(e) or surname
-            ident = doi(str(e.get("doi") or e["raw"])) or ident
+            ident = ident or doi(str(e.get("doi") or e["raw"]))
         if e and not ref:
-            found = next((k for k, v in refs.items() if match(v)), None)
+            found = unique_best([(50 if ident and doi(refs[k]) == ident else 1, k)
+                                 for k in matching_refs(ident, surname)])
             if found:
                 ref = refs[found]
                 used.add(found)
@@ -180,23 +230,26 @@ def build(w, inv, extra):
         path = (
             as_dict(target).get("path") or as_dict(target).get("file") or as_str(target)
         )
-        ranked = []
-        for aid, a in sources.items():
-            raw = a["relpath"] + " " + (a.get("header") or "")
-            score = (
-                100 * bool(path and a["relpath"] == path)
-                + 50 * bool(ident and ident == doi(raw))
-                + 10 * bool(surname and surname in raw.lower())
-                + 10 * bool(low and not key.isdigit() and low in raw.lower())
-            )
-            if score and (not path or a["relpath"] == path):
-                ranked.append((score + bool(y and y in raw), aid))
-        ranked.sort(reverse=True)
-        sid = (
-            ranked[0][1]
-            if ranked and (len(ranked) == 1 or ranked[0][0] > ranked[1][0])
-            else None
-        )
+        sid = paths.get(path)
+        if not path:
+            ranked = []
+            ident = ident or doi(ref)
+            y = y or year(e) or year(ref)
+            initial = given_initial(e.get("author") or e.get("authors") or ref, surname)
+            title = title_words(str(e.get("title") or e.get("articleTitle") or ref)) - {surname}
+            for aid, (raw, source_doi, source_title) in headers.items():
+                score = (
+                    50 * bool(ident and ident == source_doi)
+                    + 10 * bool(surname and surname in raw)
+                    + 10 * bool(low and not key.isdigit() and low in raw)
+                )
+                if score:
+                    score += bool(y and y in raw)
+                    header = sources[aid].get("header") or ""
+                    score += 15 * bool(initial and initial == given_initial(header, surname))
+                    score += 15 * bool(title & source_title)
+                    ranked.append((score, aid))
+            sid = unique_best(ranked)
         src = sources.get(sid, {})
         head = (src.get("header") or "").split("\n")[0]
         years = sorted(
@@ -253,11 +306,13 @@ def build(w, inv, extra):
         )))
         if signals:
             record(VERSION, key, cid, signals=signals)
-        if not sid and (ref or e or path):
-            record(DANGLING, key, cid, reason="missing or ambiguous full text")
         state = (
             as_dict(target).get("status") or src.get("status") or "missing_source_file"
         )
+        if not sid and (ref or e or path):
+            record(DANGLING, key, cid, reason="missing or ambiguous full text", status=state)
+        elif sid and (state != FULL or src["status"] != FULL):
+            record(DANGLING, key, cid, reason=state if state != FULL else src["status"])
         if set(signals) & {"withdrawn", "retracted", "撤稿"}:
             rank = 5
         elif any("erratum" in tag or "corrigendum" in tag for tag in signals):
@@ -348,17 +403,16 @@ def build(w, inv, extra):
             scanned_sections_anchor=[c["anchor"] for c in body],
             needs_review=not hits,
         )
+    seen_claims = {cl["claim_quote"] for cl in claims}
+    by_anchor = {c["anchor"]: c for c in body}
     for x in as_list(extra.get("claims_to_verify")):
-        if any(c["claim_quote"] == x["claim_quote"] for c in claims):
-            continue
-        c = next(
-            c
-            for c in body
-            if c["anchor"] == x["manuscript_anchor"]
-            and quote_in_text(x["claim_quote"], c["text"])
-        )
-        cid = f"CL{len(claims)+1:02}"
         q = x["claim_quote"]
+        if q in seen_claims:
+            continue
+        c = by_anchor.get(x["manuscript_anchor"])
+        require(c and quote_in_text(q, c["text"]), "invalid manuscript anchor or quote")
+        seen_claims.add(q)
+        cid = f"CL{len(claims)+1:02}"
         links = [link(k, cid) for k in citations(q)]
         anchors.extend(links)
         claims.append(
@@ -418,9 +472,14 @@ def locks(w):
     )
 
 
+def locked_scope(w):
+    current = locks(w)
+    require(check_stage(w, "rules_lock") == current, "scope or rules drift")
+    return load(w / "audit_scope.json"), current
+
+
 def scope(w):
-    require(check_stage(w, "rules_lock") == locks(w), "scope or rules drift")
-    return load(w / "audit_scope.json")
+    return locked_scope(w)[0]
 
 
 def main():

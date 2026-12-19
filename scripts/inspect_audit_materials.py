@@ -9,8 +9,9 @@ def main():
         p.add_argument("--" + k, action="store_true")
     for k in "asset table rows search regex".split():
         p.add_argument("--" + k)
-    for k, v in dict(limit=20, offset=0, max_chars=6000).items():
+    for k, v in dict(limit=20, offset=0, max_chars=3200).items():
         p.add_argument("--" + k.replace("_", "-"), type=int, default=v)
+    p.add_argument("--cursor")
     a = p.parse_args()
     w = a.work
     inv = inventory(w)
@@ -51,7 +52,7 @@ def main():
                     if int(start or 0) <= n < int(end or len(t["rows"]))
                 )
     else:
-        for c in lines(w / "chunks.jsonl"):
+        for c in lines(w / "chunks.json"):
             if c["asset_id"] not in assets:
                 continue
             if c["in_references"] and not (a.references or a.include_references):
@@ -83,20 +84,17 @@ def main():
             retrieval_diagnostics="zero matches",
             suggested_relaxations=["--list", "remove filters", "--include-references"],
         )
-    start = max(0, a.offset)
-    cap = min(6000, max(320, a.max_chars))
-    page = [dump(meta)]
-    for x in out[start : start + min(50, max(1, a.limit))]:
-        size = cap - len("\n".join(page)) - 42
-        if size < 80:
-            break
-        row = dump(x)
-        page.append(row if len(row) <= size else row[: size - 1] + "…")
-    nxt = start + len(page) - 1
-    if nxt < len(out):
-        page.append("--offset " + str(nxt))
-    trace(w, "audit_material_inspect", vars(a).__str__(), page)
-    print("\n".join(page)[: cap - 1])
+    page = paginate_items(
+        out,
+        offset=a.offset,
+        limit=a.limit,
+        max_chars=min(3200, a.max_chars),
+        cursor=a.cursor,
+        cmd_prefix='python3 -B "$P/inspect_audit_materials.py" --work "$W"',
+        extra_meta=meta,
+    )
+    trace(w, "audit_material_inspect", vars(a).__str__(), page["rendered"])
+    print(page["rendered"])
 
 
 if __name__ == "__main__":

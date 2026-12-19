@@ -1,15 +1,43 @@
 """Shared file boundaries, evidence matching and portable readers."""
 
-import sqlite3, html
 from decimal import Decimal, getcontext
-import argparse, base64, csv, datetime, hashlib, io, json, math, os, re, shlex
-import shutil, stat, subprocess, sys, tempfile, unicodedata, zipfile, zlib
-import xml.etree.ElementTree as ET
+import hashlib, io, json, math, os, re, shlex
+import stat, subprocess, sys
 from collections import defaultdict, Counter
 from pathlib import Path
 from contextlib import contextmanager
 
 ROOT = Path(__file__).resolve().parents[1]
+
+from harness_core.common_schema import (
+    DEFAULT_FALLBACK_SCHEMA,
+    KEYS,
+    TYPES,
+    WRAPS,
+    build_schema_placeholder,
+    deref,
+    discover_output_contract,
+    property_specs,
+    prune_closed,
+    schema_choices,
+)
+from harness_core.common_schema import status_of as _core_status_of
+from harness_core.common_schema import validate_against_contract as _core_validate
+from harness_core.error_accumulator import AccumulatedValidationError, ErrorAccumulator
+from harness_core.bounded_io import (
+    BRIEF_MAX_CHARS,
+    BRIEF_MAX_TOKENS,
+    HARD_MAX_CHARS,
+    compile_final_reply_brief,
+    estimate_tokens,
+    md_bullets,
+    md_table,
+    paginate_items,
+    read_records,
+    set_batch_roots,
+    truncate_text_bounded,
+    write_json_records,
+)
 
 
 def as_dict(v):
@@ -40,6 +68,7 @@ def require(ok, msg):
 
 
 def now():
+    import datetime
     return datetime.datetime.now(datetime.timezone.utc).isoformat()
 
 
@@ -99,7 +128,7 @@ def load(p):
 
 
 def lines(p):
-    return [json.loads(l) for l in readable(p).read_text().splitlines() if l]
+    return read_records(p)
 
 
 def chmod(p, m):
@@ -120,6 +149,7 @@ def mkdir(p):
 
 @contextmanager
 def atomic(p):
+    import tempfile
     p = absolute(p)
     require(not p.is_relative_to("/input"), "read-only input")
     mkdir(p.parent)
@@ -145,7 +175,7 @@ def write(p, v):
 
 
 def write_lines(p, rows):
-    write(p, "".join(dump(x) + "\n" for x in rows))
+    return write_json_records(p, rows)
 
 
 def replay_command(argv, w, inv):
@@ -172,7 +202,7 @@ def replay_command(argv, w, inv):
 
 
 def trace(w, tool, inputs, outputs, **extra):
-    p = w / "tool_trace.jsonl"
+    p = w / "tool_trace.json"
     inv = load(w / "corpus_inventory.json")
     history = lines(p) if p.exists() else []
     # Older batches may have logged absolute argv before the export step.
@@ -193,29 +223,35 @@ def trace(w, tool, inputs, outputs, **extra):
     write_lines(p, history + [row])
 
 
-class BatchParser(argparse.ArgumentParser):
-    def parse_args(self, *args, **kwargs):
-        opts = super().parse_args(*args, **kwargs)
-        _batch_roots.clear()
-        for name in ("work", "input", "output"):
-            path = getattr(opts, name, None)
-            if path:
-                _batch_roots.add(absolute(path))
-        # Resolve the roots together, independent of argument order. During
-        # replay keep auxiliary paths intact until inventory() registers the
-        # input and output roots and readable() can check every component.
-        for name, value in vars(opts).items():
-            if isinstance(value, Path):
-                if hasattr(opts, "input") or name in (
-                    "work",
-                    "output",
-                    "facets_out",
-                ):
-                    setattr(opts, name, absolute(value))
-                else:
-                    absolute(value)
-                    setattr(opts, name, value.absolute())
-        return opts
+def BatchParser():
+    import argparse
+
+    class Parser(argparse.ArgumentParser):
+        def parse_args(self, *args, **kwargs):
+            opts = super().parse_args(*args, **kwargs)
+            _batch_roots.clear()
+            for name in ("work", "input", "output"):
+                path = getattr(opts, name, None)
+                if path:
+                    _batch_roots.add(absolute(path))
+            set_batch_roots(*_batch_roots)
+            # Resolve the roots together, independent of argument order. During
+            # replay keep auxiliary paths intact until inventory() registers the
+            # input and output roots and readable() can check every component.
+            for name, value in vars(opts).items():
+                if isinstance(value, Path):
+                    if hasattr(opts, "input") or name in (
+                        "work",
+                        "output",
+                        "facets_out",
+                    ):
+                        setattr(opts, name, absolute(value))
+                    else:
+                        absolute(value)
+                        setattr(opts, name, value.absolute())
+            return opts
+
+    return Parser()
 
 
 def parser(*names):
@@ -265,19 +301,23 @@ def leaves_references(title, line):
     )
 
 
-def normalize(s, join=False):
+def normalize(s, join=False, *, fold=True):
+    import unicodedata
     s = (
         unicodedata.normalize("NFKC", s)
         .translate(str.maketrans("–—−‐‑“”’‘", '-----""' + "''"))
         .replace("\xad", "")
     )
     s = re.sub(r"(?<=\w)-[ \t]*\r?\n\s*(?=\w)", "\ue000", s)
-    return " ".join(s.replace("\ue000", "" if join else "-").split()).casefold()
+    s = " ".join(s.replace("\ue000", "" if join else "-").split())
+    return s.casefold() if fold else s
 
 
 def quote_in_text(quote, text):
     if not as_str(quote):
         return False
+    if quote == text and quote.strip() and "..." not in quote and "…" not in quote:
+        return True
     for join in (True, False):
         bits = [
             b.strip()
@@ -603,6 +643,7 @@ def pdf_trailer(data):
 
 
 def parse_pdf(data, path, stdlib, trailer=None):
+    import base64, zlib
     if b"%PDF-" not in data[:1024] or b"%%EOF" not in data[-2048:]:
         raise ValueError("truncated_pdf")
     trailer = pdf_trailer(data) if trailer is None else trailer
@@ -789,6 +830,26 @@ def parse_pdf(data, path, stdlib, trailer=None):
     )
 
 
+_ORIG_SUBPROCESS_RUN = subprocess.run
+_AVAIL_CACHE = {}
+
+
+def pdf_backend_available(name):
+    if subprocess.run is not _ORIG_SUBPROCESS_RUN:
+        return True
+    if name not in _AVAIL_CACHE:
+        if name == "pdftotext":
+            import shutil
+            _AVAIL_CACHE[name] = bool(shutil.which(name))
+        else:
+            _AVAIL_CACHE[name] = any(
+                os.path.exists(os.path.join(root, candidate))
+                for root in sys.path if isinstance(root, str)
+                for candidate in (name + ".py", name + "/__init__.py")
+            )
+    return _AVAIL_CACHE[name]
+
+
 PDF_BACKENDS = {
     "fitz": """import fitz
 doc=fitz.open(p)
@@ -813,6 +874,64 @@ def clean(s):
     return any(c.isalnum() for c in s) and not (
         BAD_GLYPH.search(s) or UNSAFE_CONTROL.search(s)
     )
+
+
+RUNNING_STAMP = re.compile(
+    r"(?:header|footer)\b.*|(?:page|p\.?)\s*\d+(?:\s*(?:of|/)\s*\d+)?"
+    r"|copyright\b.*\bpage\s*\d+|\d{1,4}", re.I
+)
+
+
+def strip_running_lines(pages):
+    """Count boundary matches once per page and always keep body content."""
+    def normalized(line):
+        return re.sub(r"\d+", "#", " ".join(line.lower().split()))
+
+    frequency = Counter()
+    exact = Counter()
+    boundaries = []
+    for _, lines in pages:
+        indices = [i for i, line in enumerate(lines) if line.strip()]
+        candidates = {}
+        for i in set(indices[:2] + indices[-2:]):
+            line = lines[i].strip()
+            if (len(line) > 120 or line.startswith(("#", "\\section"))
+                    or BODY_HEADING.match(line)
+                    or re.match(r"(?:\d+[. ]+)?(?:references|bibliography|works cited|参考文献)\b", line, re.I)):
+                continue
+            candidates[i] = (line, normalized(line))
+        frequency.update({key for line, key in candidates.values()})
+        exact.update({line for line, key in candidates.values()})
+        boundaries.append((indices, candidates))
+
+    threshold = max(2, len(pages) // 3)
+    for (_, lines), (indices, candidates) in zip(pages, boundaries):
+        stamps = {i for i, (line, _) in candidates.items() if RUNNING_STAMP.fullmatch(line)}
+        if len(stamps) == len(indices):
+            continue
+        repeated = set()
+        for i, (line, key) in candidates.items():
+            if frequency[key] < threshold:
+                continue
+            if (len(pages) > 2 or exact[line] >= 2
+                    or re.search(r"\||page|vol|journal|header|footer|copyright", line, re.I)
+                    or len(line) <= 60 and not re.search(r"[.!?。！？]$", line)):
+                repeated.add(i)
+        # A page may be entirely made up of similarly formatted observations.
+        body = [i for i in indices if i not in stamps]
+        if repeated and len(pages) >= 3:
+            first = normalized(lines[body[0]])
+            if all(normalized(lines[i]) == first for i in body[1:]):
+                repeated.clear()
+        remove = stamps | repeated
+        if len(remove) == len(indices):
+            # Keep the observations when they repeat alongside a journal title.
+            labels = {i for i in repeated if re.search(
+                r"\||\b(?:vol|journal|header|footer|copyright)\b", lines[i], re.I
+            )}
+            remove = stamps | labels if len(stamps | labels) < len(indices) else stamps
+        for i in remove:
+            lines[i] = ""
 
 
 def extract_pdf(path, stdlib_only=False):
@@ -850,6 +969,8 @@ def extract_pdf(path, stdlib_only=False):
     else:
         if not stdlib_only:
             for name, script in PDF_BACKENDS.items():
+                if not pdf_backend_available(name):
+                    continue
                 cmd = ["pdftotext", "-enc", "UTF-8", str(path), "-"]
                 if script:
                     cmd = [
@@ -871,15 +992,15 @@ def extract_pdf(path, stdlib_only=False):
                         break
                 except (subprocess.SubprocessError, OSError):
                     pass
-        try:
-            base = parse_pdf(raw, path, True, trailer)
-            issues.extend(base["issues"])
-            if not text:
+        if not text:
+            try:
+                base = parse_pdf(raw, path, True, trailer)
+                issues.extend(base["issues"])
                 attempts.append("stdlib")
                 if not locked or clean(base["text"]):
                     consider(base["text"], "stdlib")
-        except Exception as exc:
-            issues.append("stdlib:" + str(exc)[:120])
+            except Exception as exc:
+                issues.append("stdlib:" + str(exc)[:120])
     status = "ok"
     if not text and best_fallback:
         _, engine, text = best_fallback
@@ -893,12 +1014,12 @@ def extract_pdf(path, stdlib_only=False):
     # Stream exporters terminate pages. Page-list backends only join them.
     if engine in ("pdftotext", "pdfminer"):
         text = text.rstrip("\r\n \t")
-        n = text.count("\f") + 1
-        real_blank = (
-            n in base.get("empty_pages", []) and n == base["text"].count("\f") + 1
-        )
-        if not real_blank:
+        if not base:
             text = text.removesuffix("\f")
+        else:
+            n = text.count("\f") + 1
+            if n not in base["empty_pages"] or n != base["text"].count("\f") + 1:
+                text = text.removesuffix("\f")
     pages = (
         [(i, p.splitlines()) for i, p in enumerate(text.split("\f"), 1)]
         if status == "ok"
@@ -908,6 +1029,8 @@ def extract_pdf(path, stdlib_only=False):
 
     if status == "ok" and any(not any(s.strip() for s in ls) for _, ls in pages):
         issues.append("empty_pdf_page")
+    if len(pages) >= 2:
+        strip_running_lines(pages)
     return dict(
         pages=pages,
         metadata=meta,
@@ -921,200 +1044,30 @@ def extract_pdf(path, stdlib_only=False):
     )
 
 
-WRAPS = (
-    "schema",
-    "json_schema",
-    "output_schema",
-    "result_schema",
-    "result_json",
-    "response_schema",
-    "result_json_schema",
-)
-TYPES = {
-    "object": dict,
-    "array": list,
-    "string": str,
-    "boolean": bool,
-    "integer": int,
-    "number": (int, float),
-    "null": type(None),
-}
-KEYS = set(
-    "type properties required enum const nullable anyOf oneOf allOf items additionalProperties $schema $defs definitions $ref pattern minimum maximum minItems maxItems minLength maxLength title default description examples format".split()
-)
-
-
 def contract(case):
-    v = case.get("output_contract")
-    notes = []
-    for _ in range(16):
-        if isinstance(v, str):
-            try:
-                v = json.loads(v)
-            except ValueError:
-                break
-        if not isinstance(v, dict) or not v:
-            break
-        inner = None
-        for k in WRAPS:
-            x = v.get(k)
-            if isinstance(x, str) and x.lstrip().startswith("{"):
-                try:
-                    x = json.loads(x)
-                except ValueError:
-                    continue
-            if isinstance(x, dict) and set(x) & (KEYS | set(WRAPS)):
-                inner = x
-                break
-        if inner is not None:
-            v = inner
-            continue
-        if set(v) == {"result_json"} and v["result_json"] == "result.json":
-            break
-        if (
-            "properties" in v
-            or "$ref" in v
-            or v.get("type") == "object"
-            or "anyOf" in v
-            or "oneOf" in v
-        ):
-            return v, notes
-        props = {
-            k: {"type": t} for k, t in v.items() if isinstance(t, str) and t in TYPES
-        }
-        if props:
-            return (
-                dict(
-                    type="object", properties=props, required=as_list(v.get("required"))
-                ),
-                notes,
-            )
-        break
-    if v:
-        notes.append("text_spec: review original instructions")
-    return load(ROOT / "schemas/result_fallback.schema.json"), notes
+    return discover_output_contract(
+        case, fallback_schema=load(ROOT / "schemas/result_fallback.schema.json")
+    )
 
 
-def deref(s, root):
-    seen = set()
-    while "$ref" in s:
-        ref = s["$ref"]
-        require(ref.startswith("#/") and ref not in seen, "unsupported reference")
-        seen.add(ref)
-        item = root
-        for k in ref[2:].split("/"):
-            name = k.replace("~1", "/").replace("~0", "~")
-            item = item[int(name)] if isinstance(item, list) else item[name]
-        s = {**item, **{k: v for k, v in s.items() if k != "$ref"}}
-    return s
-
-
-def validate_against_contract(value, schema, notes=None, *, root=None):
-    def validate(v, s, path):
-        if isinstance(s, bool):
-            return [] if s else [path + " prohibited"]
-        s = deref(s, schema if root is None else root)
-        if notes is not None:
-            for k in sorted(set(s) - KEYS):
-                if "annotation " + k not in notes:
-                    notes.append("annotation " + k)
-        if v is None and s.get("nullable"):
-            return []
-        errors = []
-        for key in ("anyOf", "oneOf", "allOf"):
-            if key in s:
-                xs = [not validate(v, b, path) for b in s[key]]
-                if not dict(anyOf=any(xs), oneOf=sum(xs) == 1, allOf=all(xs))[key]:
-                    errors.append(path + " " + key)
-        if "enum" in s and v not in s["enum"] or "const" in s and v != s["const"]:
-            errors.append(path + " enum/const")
-        ty = s.get("type")
-        if ty and not any(
-            t in TYPES
-            and isinstance(v, TYPES[t])
-            and not (isinstance(v, bool) and t in ("number", "integer"))
-            for t in (ty if isinstance(ty, list) else [ty])
-        ):
-            return errors + [path + " type"]
-        if isinstance(v, dict):
-            props = as_dict(s.get("properties"))
-            errors.extend(
-                path + "." + k + " required"
-                for k in as_list(s.get("required"))
-                if k not in v
-            )
-            for k, x in v.items():
-                child = props[k] if k in props else s.get("additionalProperties", True)
-                if child is not True:
-                    errors += validate(x, child, path + "." + k)
-        elif isinstance(v, list) and "items" in s:
-            for i, x in enumerate(v):
-                errors += validate(x, s["items"], path + f"[{i}]")
-        if isinstance(v, str) and s.get("pattern") and not re.search(s["pattern"], v):
-            errors.append(path + " pattern")
-        if isinstance(v, (str, list, int, float)):
-            n = len(v) if isinstance(v, (str, list)) else v
-            low, high = (
-                ("minLength", "maxLength")
-                if isinstance(v, str)
-                else (
-                    ("minItems", "maxItems")
-                    if isinstance(v, list)
-                    else ("minimum", "maximum")
-                )
-            )
-            if (low in s and n < s[low]) or (high in s and n > s[high]):
-                errors.append(path + " bounds")
-        return errors
-
-    return validate(value, schema, "$")
+def validate_against_contract(value, schema, notes=None, *, root=None, root_schema=None,
+                              accumulator=None, return_details=False):
+    return _core_validate(
+        value, schema, notes,
+        root_schema=root if root is not None else root_schema,
+        accumulator=accumulator, return_details=return_details,
+    )
 
 
 def status_of(schema, success):
-    root = deref(schema, schema)
-    props = as_dict(root.get("properties"))
-    if "status" not in props and root.get("additionalProperties") is False:
+    if isinstance(schema, bool):
+        return ("complete" if success else "partial") if schema else None
+    state = _core_status_of(schema, success)
+    if state is not None:
+        return state
+    if not list(property_specs(schema, "status")):
         return None
-    s = deref(as_dict(props.get("status")), schema)
-    words = (
-        (
-            "complete",
-            "completed",
-            "ok",
-            "success",
-            "succeeded",
-            "done",
-            "完成",
-            "已完成",
-        )
-        if success
-        else (
-            "partial",
-            "incomplete",
-            "partial_success",
-            "in_progress",
-            "partial_complete",
-            "partially_completed",
-            "needs_review",
-            "pending",
-            "limited",
-            "degraded",
-            "failed",
-            "部分完成",
-            "未完成",
-        )
-    )
-    choices = as_list(s.get("enum"))[:]
-    if "const" in s:
-        choices.append(s["const"])
-    for branch in as_list(s.get("anyOf")) + as_list(s.get("oneOf")):
-        b = deref(branch, schema)
-        choices.extend(as_list(b.get("enum")))
-        if "const" in b:
-            choices.append(b["const"])
-    return next(
-        (x for word in words for x in choices if str(x).lower() == word), words[0]
-    )
+    return "complete" if success else "partial"
 
 
 def with_status(obj, schema, success):
@@ -1122,6 +1075,8 @@ def with_status(obj, schema, success):
     state = status_of(schema, success)
     if state is not None:
         result["status"] = state
+    else:
+        result.pop("status", None)
     return result
 
 
@@ -1132,10 +1087,42 @@ def downgrade(obj, schema, errors):
             result[k] = result[k] + [
                 "blocking_issues " + str(e)[:250] for e in errors[:20]
             ]
-    return result
+    return prune_closed(result, schema, schema)
+
+
+def early_partial_result(case_id, schema, sources, uncertainty, extra=None):
+    """Contract-valid honest partial result for the bootstrap/inventory stages."""
+    result = dict(
+        case_id=case_id,
+        claim_verdicts=[],
+        findings=[],
+        conservation_summary=dict(
+            total_claims=0,
+            total_findings=0,
+            claims_by_verdict={k: 0 for k in V},
+            findings_by_severity={k: 0 for k in S},
+            findings_by_category={k: 0 for k in F},
+        ),
+        uncertainty=list(uncertainty) or ["analysis pending after inventory"],
+        sources=list(sources),
+    )
+    result.update(as_dict(extra))
+    required = set()
+    for group in schema_choices(schema, schema):
+        for spec in group:
+            required.update(as_list(spec.get("required")))
+    for key in sorted(required - set(result) - {"status"}):
+        specs = list(property_specs(schema, key))
+        subspec = {"allOf": specs} if len(specs) > 1 else (specs[0] if specs else True)
+        result[key] = build_schema_placeholder(subspec, schema)
+    return prune_closed(with_status(result, schema, False), schema, schema)
 
 
 def xlsx(path):
+    import datetime
+    import xml.etree.ElementTree as ET
+    import zipfile
+
     def xml(k):
         return ET.fromstring(z.read(k))
 
@@ -1255,18 +1242,19 @@ def inventory(w):
     i, o = map(absolute, (inv["input"], inv["output"]))
     separate(w, i, o)
     _batch_roots.update([w, i, o])
+    set_batch_roots(w, i, o)
     for key in ("input", "output"):
         absolute(inv[key])
     return inv
 
 
 def check_stage(w, name):
-    x = load(w / (name + ".json"))
+    raw = readable(w / (name + ".json")).read_bytes()
     require(
-        sha(w / (name + ".json")) == readable(w / (name + ".sha256")).read_text(),
+        digest(raw) == readable(w / (name + ".sha256")).read_text(),
         name + " drift",
     )
-    return x
+    return json.loads(raw.decode("utf-8-sig"))
 
 
 def seal(w, name, x):
@@ -1511,6 +1499,8 @@ def bibliography(s, ext, issues):
 
 
 def sqltables(p):
+    import sqlite3
+
     url = readable(p).as_uri() + "?mode=ro"
     try:
         db = sqlite3.connect(url + "&immutable=1", uri=True)

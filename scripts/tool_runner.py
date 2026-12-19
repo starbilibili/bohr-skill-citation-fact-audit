@@ -4,6 +4,7 @@ from common import *
 
 
 def main():
+    import argparse
     p = parser()
     p.add_argument("--timeout", type=int, default=30)
     p.add_argument("--retries", type=int, default=0)

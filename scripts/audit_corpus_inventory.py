@@ -106,6 +106,9 @@ def parse(p, a, tables, cs, stdlib):
         if info["status"] != "ok":
             return
     elif ext == ".docx":
+        import xml.etree.ElementTree as ET
+        import zipfile
+
         with zipfile.ZipFile(p) as z:
             xml = ET.fromstring(z.read("word/document.xml"))
             pages = [
@@ -130,6 +133,7 @@ def parse(p, a, tables, cs, stdlib):
             a["entries"] = list(bibliography(s, ext, issues))
             return
         if r == TABLE:
+            import csv
             table(
                 "data",
                 list(
@@ -138,6 +142,12 @@ def parse(p, a, tables, cs, stdlib):
             )
             return
         if ext in (".htm", ".html"):
+            import html
+
+            s = re.sub(
+                r"<!--.*?-->|<(script|style|noscript|template)\b[^>]*>.*?</\1\s*>",
+                " ", s, flags=re.I | re.S,
+            )
             s = html.unescape(
                 re.sub(
                     "<[^>]+>",
@@ -167,6 +177,7 @@ def parse(p, a, tables, cs, stdlib):
 
 
 def main():
+    import shutil
     p = parser("input", "case", "task", "output")
     p.add_argument("--exclude", nargs="+", default=[])
     p.add_argument("--manuscript")
@@ -311,7 +322,7 @@ def main():
             (a.get("sha256") for a in assets if i / a["relpath"] == path), None
         )
     write(w / "snapshot_manifest.json", rows)
-    write_lines(w / "chunks.jsonl", cs)
+    write_lines(w / "chunks.json", cs)
     write(w / "tables_index.json", tables)
     inv["corpus_sha256"] = corpus_hash(w)
     seal(w, "corpus_inventory", inv)
@@ -328,16 +339,17 @@ def main():
             )
         )[:1600],
     )
+    schema, _ = contract(case)
     write(
         o / "result.json",
-        dict(
-            status="partial",
-            case_id=inv["case_id"],
-            uncertainty=notes + ["inventory only"],
-            sources=[a["relpath"] for a in assets],
+        early_partial_result(
+            inv["case_id"],
+            schema,
+            [a["relpath"] for a in assets],
+            notes + ["inventory only"],
         ),
     )
-    write(w / "tool_trace.jsonl", "")
+    write(w / "tool_trace.json", [])
     trace(w, "audit_corpus_inventory", rows, inv)
     print("assets", len(assets), "chunks", len(cs), "tables", len(tables))
 
@@ -346,7 +358,7 @@ def corpus_hash(w):
     return digest(
         [
             sha(w / x)
-            for x in ("chunks.jsonl", "tables_index.json", "snapshot_manifest.json")
+            for x in ("chunks.json", "tables_index.json", "snapshot_manifest.json")
         ]
     )
 

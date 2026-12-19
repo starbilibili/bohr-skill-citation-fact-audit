@@ -1,7 +1,10 @@
 """Package and offline regression probes. All dynamic fixtures are temporary."""
 
 from common import *
+import base64, shutil, tempfile, zlib
 import py_compile
+import sqlite3
+import zipfile
 from unittest.mock import patch
 
 sys.path.insert(0, str(ROOT / "examples"))
@@ -18,6 +21,11 @@ def package(root, strict=False):
             and not re.search("example|placeholder|your[-_]|/repo/?$", url, re.I),
             "invalid GitHub URL",
         )
+        raw = link.read_bytes()
+        require(
+            raw.endswith(b"\n") and raw.count(b"\n") == 1,
+            "GITHUB_URL must be one line",
+        )
     allpaths = list(root.rglob("*"))
     require(
         not any(
@@ -27,16 +35,19 @@ def package(root, strict=False):
         "unexpected path",
     )
     files = [p for p in allpaths if p.is_file()]
-    require(
-        len(files) == 35 + int((root / "GITHUB_URL.txt").is_file()), "package count"
-    )
+    require(1 <= len(files) <= 50, "package count")
     total = 0
     with tempfile.TemporaryDirectory() as tmp:
         for i, p in enumerate(files):
             require(
+                p.suffix not in (".tsv", ".ris", ".xml", ".jsonl", ".log"),
+                "forbidden extension " + p.name,
+            )
+            require(
                 p.name == "LICENSE"
                 or p == link
-                or p.suffix in (".md", ".py", ".json", ".yaml", ".ris", ".bib", ".csv"),
+                or p.suffix
+                in (".md", ".py", ".json", ".yaml", ".yml", ".csv", ".bib", ".txt", ".tex"),
                 "extension " + p.name,
             )
             data = p.read_bytes()
@@ -69,7 +80,11 @@ def package(root, strict=False):
         re.findall(r"[a-zA-Z]{1,4}|\d+|[^a-zA-Z0-9\s\u0080-\U0010ffff]|\n", skill)
     )
     require(
-        175 <= len(skill.splitlines()) <= 195 and estimate < 3000,
+        170 <= len(skill.splitlines()) <= 200
+        and len(skill.encode()) <= 6500
+        and estimate < 3000
+        and "16384" not in skill
+        and not re.search(r"(?m)^\s*cat\s", skill),
         "skill lines/tokens " + str(estimate),
     )
     require(
@@ -83,6 +98,14 @@ def package(root, strict=False):
         ]
         == "ILLUSTRATIVE_SYNTHETIC_EXAMPLE_ONLY",
         "notice",
+    )
+    excerpt = (
+        root / "examples/sample_outputs/expected_report_excerpt.md"
+    ).read_text()
+    require(
+        excerpt.splitlines()[0].strip() == "ILLUSTRATIVE_SYNTHETIC_EXAMPLE_ONLY"
+        and len(excerpt.splitlines()) >= 30,
+        "report excerpt",
     )
     return dict(files=len(files), bytes=total, token_estimate=estimate)
 

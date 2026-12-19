@@ -85,11 +85,19 @@ if __name__ == "__main__":
     p = BatchParser()
     p.add_argument("--stdlib-only", action="store_true")
     p.add_argument("--dest", type=Path)
+    p.add_argument("--keep-out", action="store_true")
     a = p.parse_args()
-    with tempfile.TemporaryDirectory() as tmp:
-        if a.dest:
-            require(
-                not a.dest.exists() and not a.dest.is_relative_to(HERE.parent),
-                "use fresh destination outside package",
-            )
-        print(run_demo(a.dest or Path(tmp), a.stdlib_only))
+    if a.keep_out:
+        require(not a.dest, "use either --dest or --keep-out")
+        root = Path(tempfile.mkdtemp(prefix="s16_demo_"))
+        print(run_demo(root, a.stdlib_only))
+        print("kept work:", root / "work")
+        print("kept output:", root / "output")
+    else:
+        with tempfile.TemporaryDirectory() as tmp:
+            if a.dest:
+                require(
+                    not a.dest.exists() and not a.dest.is_relative_to(HERE.parent),
+                    "use fresh destination outside package",
+                )
+            print(run_demo(a.dest or Path(tmp), a.stdlib_only))

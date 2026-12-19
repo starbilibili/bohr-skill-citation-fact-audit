@@ -1,6 +1,64 @@
 from contract_compiler import *
 from finding_and_chain_reconciler import snippet
 from evidence_grounding_verifier import rollback, scope
+from harness_core.skill_runner import StateManager
+
+
+GATE_HINTS = {
+    1: "Restore sealed stage artifacts and rerun evidence_grounding_verifier --rollback-verify.",
+    2: "Rerun finding_and_chain_reconciler so grounding and candidate hashes match.",
+    3: "Re-project result.json against the case output_contract via contract_compiler.",
+    4: "Fix fabricated totals or ungrounded numbers in draft/payload, then recompile.",
+    5: "Recompile so the CSV ledgers and repro_audit.py match the sealed candidate.",
+    6: "Recompile report.md with --append-missing-claims to restore every evidence line.",
+    7: "Keep tool_trace.json complete and export it unchanged.",
+    8: "Regenerate final_reply_brief.md via compile_final_reply_brief (<=400 tokens).",
+}
+
+
+def gate_details(gates, errors):
+    details = []
+    for n in sorted(k for k, v in gates.items() if not v):
+        msg = next(
+            (e for e in errors if e.startswith(f"Gate {n} ")), f"Gate {n} failed"
+        )
+        details.append(
+            dict(
+                code=f"GATE_{n}",
+                path="$",
+                message=str(msg)[:300],
+                fix_hint=GATE_HINTS.get(n, "Fix the reported blocker and rerun the audit."),
+            )
+        )
+    return details
+
+
+def refresh_state(w, inv, o, ok, notes, errors=None, gates=None):
+    try:
+        mgr = StateManager(w)
+        if not ok and not mgr.exists():
+            return
+        mgr.init_or_load(
+            skill_dir=ROOT,
+            input_dir=Path(inv["input"]),
+            output_dir=o,
+            case_id=inv["case_id"],
+        )
+        if ok:
+            mgr.record_step_ok(
+                "audit",
+                artifacts={"gate_report": "gate_report.json"},
+                status="complete",
+                advisory_issues=list(notes)[:20],
+                case_id=inv["case_id"],
+            )
+        else:
+            acc = ErrorAccumulator("audit")
+            for d in gate_details(gates or {}, errors or []):
+                acc.add(d["code"], d["message"], fix_hint=d["fix_hint"])
+            mgr.record_step_fail("audit", acc)
+    except (OSError, ValueError, KeyError):
+        pass
 
 
 def main():
@@ -100,7 +158,7 @@ def main():
 
     def g7():
         nonlocal exported
-        logged = lines(w / "tool_trace.jsonl")
+        logged = lines(w / "tool_trace.json")
         exported = load(o / "tool_trace.json")
         require(exported and logged[: len(exported)] == exported, "trace drift")
         require(
@@ -139,8 +197,8 @@ def main():
         require(rec["uncertainty"], "no uncertainty")
         b = readable(o / "final_reply_brief.md").read_text()
         require(
-            0 < len(b) <= 2500
-            and len(b.encode()) <= 400
+            0 < len(b) <= BRIEF_MAX_CHARS
+            and estimate_tokens(b) <= BRIEF_MAX_TOKENS
             and b in (brief(rec, "partial"), brief(rec, "complete")),
             "brief mismatch",
         )
@@ -176,19 +234,65 @@ def main():
     except Exception:
         out = dict(result, status="partial", uncertainty=errors)
     report = dict(
-        gates=gates, blocking_issues=errors, advisory_issues=notes, status=mode
+        gates=gates,
+        blocking_issues=errors,
+        advisory_issues=notes,
+        status=mode,
+        audit_passed=ok,
+        gates_passed=sum(gates.values()),
+        error_details=gate_details(gates, errors),
+        fix_hints=[
+            d["fix_hint"] for d in gate_details(gates, errors) if d["fix_hint"]
+        ],
+    )
+    out = sync_full_result_index(
+        o,
+        inv,
+        rec if gates.get(1) and gates.get(2) else {},
+        schema,
+        cand,
+        success,
+        ok,
+        errors,
+        out,
     )
     write(w / "gate_report.json", report)
     write(o / "result.json", out)
     if ok:
         write(o / "final_reply_brief.md", brief(rec, mode))
+        write(
+            w / "partial_diagnostics.json",
+            dict(
+                stage="audit",
+                case_id=inv["case_id"],
+                status=mode,
+                audit_passed=True,
+                gates_passed=sum(gates.values()),
+                blocking_issues=[],
+                advisory_issues=notes[:20],
+                uncomputed_required_fields=[],
+                pending_human_confirmation=[
+                    x["claim_id"] for x in rec["pending_human_confirmation"]
+                ],
+                result_fallback=False,
+                next_cmd=(
+                    ""
+                    if success
+                    else 'python3 -B "$S/scripts/skill_runner.py" status --work "$W"'
+                ),
+                timestamp=now(),
+            ),
+        )
+        refresh_state(w, inv, o, ok=True, notes=notes)
     elif gates[2] and gates[4]:
         # Only restore outputs from a fully revalidated ledger.
         for name, value in exports(rec, cand).items():
             write(o / name, value)
+    if not ok:
+        refresh_state(w, inv, o, ok=False, notes=notes, errors=errors, gates=gates)
     trace(w, "consistency_audit", cand, report)
     if gates[7]:
-        write(o / "tool_trace.json", lines(w / "tool_trace.jsonl"))
+        write(o / "tool_trace.json", lines(w / "tool_trace.json"))
     print(dump(report)[:490])
     sys.exit(0 if ok else 2)
 

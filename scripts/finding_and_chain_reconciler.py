@@ -3,6 +3,7 @@
 from common import *
 from evidence_grounding_verifier import (
     verified,
+    verified_with_scope,
     scope,
     ground,
     corpus,
@@ -23,6 +24,8 @@ ACTIONS = [
     "取得可读全文后复核",
 ]
 LABEL = {
+    "condition or restriction violation": "与来源所列例外条件冲突",
+    "omitted source restriction": "遗漏来源所列适用范围",
     "numeric mismatch": "报告值与对照读数冲突",
     "population extrapolation": "体外或小样本证据不足以外推总体",
     "uncontrolled causal claim": "缺少对照，因果解释不足",
@@ -35,6 +38,40 @@ LABEL = {
     "limited overlap or version caveat": "范围或版本仍有限定条件",
     "no matching concept in best passage": "最接近的段落未对应核心概念",
 }
+
+
+SCIENCE_UNITS = (
+    r"\d+(?:\.\d+)?\s*(?:mg/l|[uμµ]g/l|[uμµ]g/ml|ng/ml|pg/ml|mmol/l|[uμµ]mol/l|"
+    r"kg/m[2²]|m[2²]|°c|k\b|个月|-?fold\b|倍稀释|倍)"
+)
+SCIENCE_STAT_PROSE = re.compile(
+    r"(?i)(?<![a-z0-9_])(?:(?:\d{1,2}\s*[%％]\s*)?(?:ci\b|confidence\s+interval|置信区间)"
+    r"|auc|roc|hr|(?-i:OR)|or(?=\s*[=<>:])|rr|s?md|sd|se|iqr|p[_-]?adj|adjusted\s+p|fdr"
+    r"|power|检验效能|bmi|效应量|风险比|比值比|均值|中位数|样本量?)"
+    r"(?:[_\s-]?(?:adj|adjusted|fdr|bonf|corr|value|值))?\s*(?:[=<>:：≤≥≈~为]|\bof\b)?\s*"
+    r"(?:[\[(（]\s*" + NUM + r"\s*[,，]\s*" + NUM +
+    r"|[\[(（]?\s*" + NUM + r"(?:\s*(?:[-–—~至]|to)\s*" + NUM + r")?)(?:\s*kg/m[2²])?"
+    r"|p\s*值(?:均)?\s*为\s*" + NUM +
+    r"|(?:未跨(?:越)?(?:\s*无效线)?|无效线)\s*[01](?:\.0+)?(?![.\d])"
+    r"|" + SCIENCE_UNITS +
+    r"|\d+\s*[名例位组个家所]?\s*(?:受试者|患者|参与者|研究中心|临床中心|中心|样本|队列|试验|研究|分组|组别|机构|医院|实验室)"
+    r"|\d+\s*(?:subjects?|participants?|patients?|centers?|centres?|groups?|cohorts?|samples?|studies|trials?|sites?|hospitals?)\b"
+)
+
+SCIENCE_GENERAL_PROSE = re.compile(
+    r"(?i)"
+    r"(?<![a-z0-9_])(?:n|p|mean|median|power|检验效能|bmi|beta|β|alpha|α|i2|r2|r²|f|t|z|q|χ2|chi2|比例|差值)"
+    r"(?:[_\s-]?(?:adj|adjusted|fdr|bonf|corr|value|值))?\s*(?:[=<>:：≤≥≈~为]|\bof\b)?\s*" + NUM +
+    r"|(?:附录|Appendix|Supplement)\s*[A-Za-z0-9]+(?:\.\d+)*"
+    r"|" + SCIENCE_UNITS + r"|\d+(?:\.\d+)?\s*岁"
+    r"|\d+(?:\.\d+)?\s*[%％]"
+    r"|\d+\.\d+|(?<!\d)\.\d+"
+    r"|\d+\s*[/∶:]\s*\d+"
+    r"|\d+(?:\.\d+)?\s*[-–~至]\s*\d+(?:\.\d+)"
+    r"|\d+\s*[名例位组类种次轮倍]"
+    r"|\d+\s*(?:items?|dimensions?|states?|domains?|years?|months?|weeks?|days?|hours?|pages?|sections?)\b"
+    r"|\d+\s*(?:mg/l|ug/ml|mmol/l|kg|cm|mm|ml|°c|k)\b"
+)
 
 
 def totals(rows, fs):
@@ -132,7 +169,9 @@ def flat_counts(counts):
     }
 
 
-def verify_audit_numbers(text, counts, rows):
+def verify_audit_numbers(text, counts, rows, row_index=None):
+    if not re.search(r"\d", text):
+        return []
     errors = []
     tot = flat_counts(counts)
     aliases = {
@@ -157,7 +196,7 @@ def verify_audit_numbers(text, counts, rows):
     field = r"(?:总主张数|主张总数|主张数|总问题数|问题总数|问题数|" + "|".join(
         k for k in names if k in tot
     ) + ")"
-    # Preserve the numeric slots of explicit totals when removing prose units.
+    # Validate explicit totals before removing prose units.
     count_pattern = re.compile(
         rf"(?:(?P<label>{labels})\s*(?:{total}\s*(?:为|[:：=])?|[:：=]|数为|为|有|is\b)\s*"
         rf"|(?P<field>{field})\s*"
@@ -174,8 +213,11 @@ def verify_audit_numbers(text, counts, rows):
         if int(n) != tot[names[label.lower()]]:
             errors.append("invalid count " + label + " " + n)
 
-    row_index = {x["claim_id"]: x for x in rows}
+    if row_index is None:
+        row_index = {x["claim_id"]: x for x in rows}
     for line in text.splitlines():
+        if not re.search(r"\d", line):
+            continue
         ids = re.findall(r"CL\d+", line)
         selected = [row_index[r] for r in ids if r in row_index]
         for r in selected:
@@ -190,24 +232,8 @@ def verify_audit_numbers(text, counts, rows):
             # Each metric must follow its own claim, even within a single sentence.
             for part in re.split(r"(?=CL\d+)", line):
                 if part:
-                    errors.extend(verify_audit_numbers(part, counts, rows))
+                    errors.extend(verify_audit_numbers(part, counts, rows, row_index))
             continue
-        slots = {m.start("n") for m in count_pattern.finditer(line)}
-        slots.update(m.start(1) for m in before.finditer(line))
-
-        def strip_prose(m):
-            # A year or a classifier can also be the literal value of a total.
-            if any(i in slots for i in range(*m.span())):
-                return m[0]
-            if m[0][0].isdigit() and re.search(
-                r"(?:(?<![a-z])(?:n|p|mean|ratio|difference|effect)\s*[=<>:≤≥]+|"
-                r"样本量|均值|差值|人数|比例)\s*(?:为|[=:：])?\s*$",
-                line[:m.start()], re.I,
-            ):
-                return m[0]
-            return "·"
-
-        line = re.sub(TAX["whitelist"], strip_prose, line, flags=re.I)
 
         def reverse_count(m):
             check(m[2], m[1])
@@ -221,17 +247,28 @@ def verify_audit_numbers(text, counts, rows):
         line = count_pattern.sub(forward_count, line)
         if selected:
             for m in re.finditer(
-                r"(?<![a-z])(n|p|mean|ratio|difference|effect)\s*=\s*(" + NUM + r")", line, re.I
+                r"(?<![a-z])(?P<en>n|p|mean|ratio|difference|effect)\s*=\s*(?P<v1>" + NUM + r")"
+                r"|(?P<cn>样本量|均值|中位数|p\s*值(?:均)?)\s*(?:为|[=:：])\s*(?P<v2>" + NUM + r")",
+                line, re.I,
             ):
+                metric = (
+                    m["en"]
+                    or {"样本量": "n", "均值": "mean", "中位数": "median"}.get(m["cn"], "p")
+                ).lower()
+                value = m["v1"] or m["v2"]
                 values = [
                     c[k][1:]
                     for r in selected
                     for c in r["numeric_checks"]
-                    if c["metric"] == m[1].lower()
+                    if c["metric"] == metric
                     for k in ("claim", "evidence")
                 ]
-                if m[2] not in values:
+                if value not in values:
                     errors.append("wrong metric " + m[0])
+        line = SCIENCE_STAT_PROSE.sub(" ", line)
+        line = re.sub(TAX["whitelist"], " ", line, flags=re.I)
+        if not ids:
+            line = SCIENCE_GENERAL_PROSE.sub(" ", line)
         allowed = {
             n
             for r in selected
@@ -239,13 +276,23 @@ def verify_audit_numbers(text, counts, rows):
             for k in ("claim", "evidence", "delta")
             for n in re.findall(NUM, c[k])
         }
-        for n in re.findall(NUM, line):
-            if n not in allowed:
+        percentages = set()
+        if "%" in line or "％" in line:
+            for r in selected:
+                ratios = {Decimal(c[k][1:]) for c in r["numeric_checks"]
+                          if c["metric"] == "ratio" for k in ("claim", "evidence")}
+                for quote in (r["manuscript_quote"], r["source_quote"]):
+                    for pct in re.findall(r"(" + NUM + r")\s*[%％]", quote or ""):
+                        if Decimal(pct) / 100 in ratios:
+                            percentages.add(pct)
+        for match in re.finditer(r"(" + NUM + r")(\s*[%％])?", line):
+            n = match[1]
+            if n not in (percentages if match[2] else allowed):
                 errors.append("unverified number " + n)
     return errors
 
 
-def check_text(value, counts, rows):
+def text_errors(value, counts, rows, row_index=None):
     errors = overclaim_scan(value)
     for s in prose(value):
         if re.search(
@@ -253,8 +300,23 @@ def check_text(value, counts, rows):
             s,
         ) and any(x["verdict"] == V[5] for x in rows):
             errors.append("absence assertion")
-        errors += verify_audit_numbers(s, counts, rows)
+        errors += verify_audit_numbers(s, counts, rows, row_index)
+    return errors
+
+
+def check_text(value, counts, rows):
+    errors = text_errors(value, counts, rows)
     require(not errors, errors[:6])
+
+
+def collect_text_errors(acc, value, counts, rows, path, row_index=None):
+    for msg in text_errors(value, counts, rows, row_index):
+        acc.add(
+            "TEXT_VIOLATION",
+            str(msg)[:300],
+            path=path,
+            fix_hint="Fix explicit totals, drop ungrounded numbers/overclaims, or cite verified CLxx metrics.",
+        )
 
 
 def brief_line(r):
@@ -274,157 +336,247 @@ def brief_line(r):
     )
 
 
-def reconcile(w, payload):
+def reconcile(w, payload, acc=None):
+    own = ErrorAccumulator("reconcile")
     if payload.get("contract_values") == []:
         payload["contract_values"] = {}
     inv = inventory(w)
-    sc = scope(w)
-    ev = verified(w)
+    ev, sc = verified_with_scope(w)
     base = template(ev, sc)
-    errors = validate_against_contract(
-        payload, load(ROOT / "schemas/audit_findings_payload.schema.json")
+    own.extend_from_schema_errors(
+        validate_against_contract(
+            payload,
+            load(ROOT / "schemas/audit_findings_payload.schema.json"),
+            return_details=True,
+        ),
+        prefix_code="PAYLOAD_SCHEMA_INVALID",
     )
-    require(not errors, errors)
-    rows = payload["claim_verdicts"]
-    fs = payload["findings"]
-    require(set(payload["checked_facets"]) >= set(F), "missing facet")
-    require(
-        set(payload.get("checked_sections") or []) >= set(sc["sections"]),
-        "missing section",
+    rows = as_list(payload.get("claim_verdicts"))
+    fs = as_list(payload.get("findings"))
+    own.check(
+        set(as_list(payload.get("checked_facets"))) >= set(F),
+        "MISSING_FACET", "missing facet", path="$.checked_facets",
+        fix_hint="Cover all six review facets listed in skeleton_hints.json.",
     )
-    require(
+    own.check(
+        set(as_list(payload.get("checked_sections"))) >= set(sc["sections"]),
+        "MISSING_SECTION", "missing section", path="$.checked_sections",
+        fix_hint="Include every manuscript section from audit_scope.json.",
+    )
+    own.check(
         len(rows) == len(base["claim_verdicts"]) and len(fs) >= len(base["findings"]),
-        "lost claims/findings",
+        "LOST_CLAIMS_OR_FINDINGS", "lost claims/findings", path="$.claim_verdicts",
+        fix_hint="Keep every prefilled claim and grounded finding from payload_template.json.",
     )
     docs, points = corpus(w)
     byid = {}
     for cl, r, expected in zip(sc["claims_to_verify"], rows, base["claim_verdicts"]):
-        require(
+        own.check(
             all(r.get(k) == v for k, v in expected.items()),
-            "claim drift " + cl["claim_id"],
+            "CLAIM_DRIFT", "claim drift " + cl["claim_id"],
+            path="$.claim_verdicts." + cl["claim_id"],
+            fix_hint="Restore the verified evidence fields for this claim.",
         )
-        ground(r, cl, sc, docs, points)
-        byid[r["claim_id"]] = (r, cl)
-    counts = totals(rows, fs)
+        try:
+            ground(r, cl, sc, docs, points)
+        except (ValueError, KeyError, TypeError) as e:
+            own.add(
+                "GROUNDING_FAILED", str(e)[:300],
+                path="$.claim_verdicts." + cl["claim_id"],
+                fix_hint="Re-anchor manuscript/source quotes to the original passages.",
+            )
+        if r.get("claim_id"):
+            byid[r["claim_id"]] = (r, cl)
+    counts = None
+    try:
+        counts = totals(rows, fs)
+    except (ValueError, KeyError, TypeError) as e:
+        own.add(
+            "CONSERVATION_FAILED", str(e)[:300], path="$.conservation_summary",
+            fix_hint="claims = sum(6 verdicts); findings = sum(4 severities) = sum(6 categories).",
+        )
     pending = as_list(payload.get("pending_human_confirmation"))
-    require(
-        all(x in pending for x in ev["pending_human_confirmation"]), "missing pending"
+    own.check(
+        all(x in pending for x in ev["pending_human_confirmation"]),
+        "MISSING_PENDING", "missing pending", path="$.pending_human_confirmation",
+        fix_hint="Keep every pending_human_confirmation item from the template.",
     )
     seen = set()
     for i, f in enumerate(fs):
-        require(
-            f["finding_id"] == f"F{i+1:02}"
+        own.check(
+            f.get("finding_id") == f"F{i+1:02}"
             and f.get("defect_summary")
             and f.get("recommended_action"),
-            "finding sequence or content",
+            "FINDING_SEQUENCE", "finding sequence or content", path=f"$.findings[{i}]",
+            fix_hint="Number findings F01.. in order; keep defect_summary and recommended_action.",
         )
-        signature = (f.get("claim_id"), f["issue_category"], f["defect_summary"])
-        require(signature not in seen, "duplicate finding")
+        signature = (f.get("claim_id"), f.get("issue_category"), f.get("defect_summary"))
+        own.check(
+            signature not in seen, "DUPLICATE_FINDING", "duplicate finding",
+            path=f"$.findings[{i}]", fix_hint="Remove the duplicated finding entry.",
+        )
         seen.add(signature)
         if i < len(base["findings"]):
             expected = base["findings"][i]
-            require(
+            own.check(
                 all(
                     f.get(k) == expected.get(k)
                     for k in ("claim_id", "severity", "verdict")
                 ),
-                "finding drift",
+                "FINDING_DRIFT", "finding drift", path=f"$.findings[{i}]",
+                fix_hint="Keep claim_id/severity/verdict of the grounded finding unchanged.",
             )
         if f.get("norm_check"):
-            require(i >= len(base["findings"]), "cannot replace grounded finding")
-            clue = sc["norm_and_method_clues"][f["norm_check"]]
-            require(
-                not clue["count"]
+            own.check(
+                i >= len(base["findings"]), "NORM_REPLACES_GROUNDED",
+                "cannot replace grounded finding", path=f"$.findings[{i}]",
+                fix_hint="Append norm_check findings after the grounded findings.",
+            )
+            clue = as_dict(sc["norm_and_method_clues"]).get(f["norm_check"])
+            if own.check(
+                clue is not None
+                and not clue["count"]
                 and clue["scanned_sections_anchor"]
                 and f.get("scanned_sections_anchor") == clue["scanned_sections_anchor"]
-                and f["issue_category"] == F[5],
-                "unproved absence",
-            )
-            f.update(
-                claim_id="",
-                manuscript_anchor=compact(
-                    ", ".join(clue["scanned_sections_anchor"]), 11
-                ),
-                manuscript_quote="",
-                source_anchor="",
-                source_quote="",
-                verdict="not_detected",
-            )
+                and f.get("issue_category") == F[5],
+                "UNPROVED_ABSENCE", "unproved absence", path=f"$.findings[{i}]",
+                fix_hint="Prove absence with norm_check plus the full scanned_sections_anchor list.",
+            ):
+                f.update(
+                    claim_id="",
+                    manuscript_anchor=compact(
+                        ", ".join(clue["scanned_sections_anchor"]), 11
+                    ),
+                    manuscript_quote="",
+                    source_anchor="",
+                    source_quote="",
+                    verdict="not_detected",
+                )
         else:
+            if f.get("claim_id") not in byid:
+                own.add(
+                    "UNKNOWN_CLAIM_REF",
+                    "finding references unknown claim " + str(f.get("claim_id")),
+                    path=f"$.findings[{i}]",
+                    fix_hint="Point the finding at an existing CLxx claim_id.",
+                )
+                continue
             r, cl = byid[f["claim_id"]]
-            require(
+            own.check(
                 r["verdict"] not in (V[0], V[5]) and r["verdict"] == f["verdict"],
-                "unsupported finding",
+                "UNSUPPORTED_FINDING", "unsupported finding", path=f"$.findings[{i}]",
+                fix_hint="Findings must match a non-supported, non-pending claim verdict.",
             )
             if GHOST in r["chain_flags"]:
-                require(
+                own.check(
                     f.get("bibliography_check_proof") == sc["bibliography_check_proof"],
-                    "ghost proof",
+                    "GHOST_PROOF", "ghost proof", path=f"$.findings[{i}]",
+                    fix_hint="Copy bibliography_check_proof from audit_scope.json verbatim.",
                 )
-            ground(f, cl, sc, docs, points)
-            require(
+            try:
+                ground(f, cl, sc, docs, points)
+            except (ValueError, KeyError, TypeError) as e:
+                own.add(
+                    "GROUNDING_FAILED", str(e)[:300], path=f"$.findings[{i}]",
+                    fix_hint="Re-anchor finding quotes to the original passages.",
+                )
+            own.check(
                 all(
                     f.get(k) == r.get(k)
                     for k in ("source_or_data_ref", "source_anchor", "source_quote")
                 ),
-                "source drift",
+                "SOURCE_DRIFT", "source drift", path=f"$.findings[{i}]",
+                fix_hint="Keep the finding source fields identical to its claim verdict.",
             )
-    for k, v in flat_counts(counts).items():
-        if k in payload:
-            require(payload[k] == v, "count drift " + k)
-    if "conservation_summary" in payload:
-        require(payload["conservation_summary"] == counts, "wrong totals")
-    check_text(
-        {k: v for k, v in payload.items() if k not in base and k not in counts},
-        counts,
-        rows,
-    )
-    for r in rows + fs:
-        keys = [
-            "rationale",
-            "text",
-            "summary",
-            "recommendation",
-            "recommended_action",
-            "revision_suggestion",
-            "defect_summary",
-            "conclusion",
-        ]
-        check_text(
-            "[" + r["claim_id"] + "] " + " ".join(as_str(r.get(k)) for k in keys),
-            counts,
-            rows,
-        )
-    contract = as_dict(payload.get("contract_values"))
-    known = flat_counts(counts)
-    for k, val in contract.items():
-        if k in known:
-            require(val == known[k], "contract count " + k)
-        elif k in ("title", "year", "version", "date", "report_id", "case_id"):
-            require(not overclaim_scan(val), "overclaim")
-        else:
-            check_text({k: val}, counts, rows)
-    require(not overclaim_scan([r.get("rationale") for r in rows + fs]), "overclaim")
-    for item in pending:
-        if item not in ev["pending_human_confirmation"]:
-            require(
-                item.get("claim_id") in byid
-                and item.get("reason_code")
-                and item.get("what_to_confirm"),
-                "invalid confirmation item",
+    if counts is not None:
+        for k, v in flat_counts(counts).items():
+            if k in payload:
+                own.check(
+                    payload[k] == v, "COUNT_DRIFT", "count drift " + k, path="$." + k,
+                    fix_hint="Use the recomputed conservation counts, not hand-written totals.",
+                )
+        if "conservation_summary" in payload:
+            own.check(
+                payload["conservation_summary"] == counts, "WRONG_TOTALS",
+                "wrong totals", path="$.conservation_summary",
+                fix_hint="Copy conservation_summary from the recomputed totals.",
             )
-            for value in prose(item):
-                for line in value.splitlines():
-                    check_text(item["claim_id"] + " " + line, counts, rows)
-    outrows = [
-        dict(
-            r,
-            linked_finding_ids=[
-                f["finding_id"] for f in fs if f["claim_id"] == r["claim_id"]
-            ],
+        collect_text_errors(
+            own,
+            {k: v for k, v in payload.items() if k not in base and k not in counts},
+            counts, rows, "$.payload",
         )
-        for r in rows
-    ]
+        row_index = {r["claim_id"]: r for r in rows}
+        for r in rows + fs:
+            keys = [
+                "rationale",
+                "text",
+                "summary",
+                "recommendation",
+                "recommended_action",
+                "revision_suggestion",
+                "defect_summary",
+                "conclusion",
+            ]
+            collect_text_errors(
+                own,
+                "[" + str(r.get("claim_id")) + "] "
+                + " ".join(as_str(r.get(k)) for k in keys),
+                counts, rows, "$.rows." + str(r.get("claim_id") or r.get("finding_id")),
+                row_index,
+            )
+        contract_values = as_dict(payload.get("contract_values"))
+        known = flat_counts(counts)
+        for k, val in contract_values.items():
+            if k in known:
+                own.check(
+                    val == known[k], "CONTRACT_COUNT", "contract count " + k,
+                    path="$.contract_values." + k,
+                    fix_hint="Contract counts must equal the recomputed totals.",
+                )
+            elif k in ("title", "year", "version", "date", "report_id", "case_id"):
+                own.check(
+                    not overclaim_scan(val), "OVERCLAIM", "overclaim",
+                    path="$.contract_values." + k,
+                    fix_hint="Remove absolute or causal overclaims from contract values.",
+                )
+            else:
+                if isinstance(val, (int, float, str)):
+                    collect_text_errors(
+                        own, f"{k}: {val}", counts, rows, "$.contract_values." + k
+                    )
+                else:
+                    collect_text_errors(
+                        own, {k: val}, counts, rows, "$.contract_values." + k
+                    )
+        for msg in overclaim_scan([r.get("rationale") for r in rows + fs]):
+            own.add(
+                "OVERCLAIM", str(msg)[:300], path="$.rationale",
+                fix_hint="Rewrite the rationale without absolute or causal overclaims.",
+            )
+        for item in pending:
+            if item not in ev["pending_human_confirmation"]:
+                if own.check(
+                    item.get("claim_id") in byid
+                    and item.get("reason_code")
+                    and item.get("what_to_confirm"),
+                    "INVALID_CONFIRMATION", "invalid confirmation item",
+                    path="$.pending_human_confirmation",
+                    fix_hint="Each pending item needs claim_id, reason_code and what_to_confirm.",
+                ):
+                    for value in prose(item):
+                        for line in value.splitlines():
+                            collect_text_errors(
+                                own, item["claim_id"] + " " + line, counts, rows,
+                                "$.pending_human_confirmation." + item["claim_id"],
+                            )
+    if acc is not None:
+        acc.merge(own)
+    own.raise_if_errors()
+    linked = defaultdict(list)
+    for f in fs:
+        linked[f["claim_id"]].append(f["finding_id"])
+    outrows = [dict(r, linked_finding_ids=linked[r["claim_id"]]) for r in rows]
     warnings = (
         inv["advisory"] + list(prose(payload.get("uncertainty")) or [])
         or base["uncertainty"]
@@ -475,16 +627,29 @@ def snippet(rec):
     )
 
 
+_CHECKED_CACHE = {}
+
+
 def checked(w):
     rec = check_stage(w, "reconciled_audit")
-    p = load(w / "accepted_payload.json")
     saved = check_stage(w, "review_origin")
-    require(sha(Path(saved["path"])) == saved["sha256"], "review payload changed")
-    require(rec == reconcile(w, p), "reconcile drift")
+    review_hash = sha(Path(saved["path"]))
+    require(review_hash == saved["sha256"], "review payload changed")
+    key = (
+        str(w.resolve()), sha(w / "reconciled_audit.json"), sha(w / "accepted_payload.json"),
+        sha(w / "evidence_verification.json"), sha(w / "audit_scope.json"), review_hash,
+    )
+    if key in _CHECKED_CACHE:
+        # Recheck dependencies outside the cache key, including stage seals.
+        verified(w)
+    else:
+        require(rec == reconcile(w, load(w / "accepted_payload.json")), "reconcile drift")
     require(
         readable(w / "verified_audit_snippet.md").read_text() == snippet(rec),
         "snippet drift",
     )
+    # Keep only successful validation markers, never mutable audit records.
+    _CHECKED_CACHE[key] = True
     return rec
 
 
@@ -492,9 +657,10 @@ def main():
     a = parser("payload").parse_args()
     w = a.work
     inventory(w)
+    acc = ErrorAccumulator("reconcile")
     try:
         p = load(a.payload or w / "audit_payload.json")
-        rec = reconcile(w, p)
+        rec = reconcile(w, p, acc)
         origin = readable(a.payload or w / "audit_payload.json")
         seal(w, "review_origin", dict(path=str(origin), sha256=sha(origin)))
         write(w / "accepted_payload.json", p)
@@ -502,8 +668,16 @@ def main():
         write(w / "verified_audit_snippet.md", snippet(rec))
         trace(w, "finding_chain_reconcile", p, rec)
         print("claims", len(rec["claim_verdicts"]), "findings", len(rec["findings"]))
+    except AccumulatedValidationError as e:
+        write(w / "reconcile_errors.json", e.accumulator.to_dict())
+        print(e.accumulator.to_bounded_text(), file=sys.stderr)
+        sys.exit(2)
     except Exception as e:
-        write(w / "reconcile_errors.json", dict(blocking_issues=[str(e)[:500]]))
+        acc.add(
+            "RECONCILE_RUNTIME_ERROR", str(e)[:500], path="$",
+            fix_hint="Inspect the $W stage artifacts, fix the reported blocker, and rerun.",
+        )
+        write(w / "reconcile_errors.json", acc.to_dict())
         raise
 
 
